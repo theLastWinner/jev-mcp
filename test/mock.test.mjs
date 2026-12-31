@@ -2,7 +2,10 @@
 // jev_extract gating branches and wire payload with controlled answers, so the
 // tests do not depend on live model behavior or an API key.
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/client";
@@ -904,8 +907,9 @@ test("compatible provider fails closed in the tools for answers malformed per qu
 });
 
 test("compatible provider rejects malformed or incomplete usage", async () => {
+  // An absent output_tokens is tolerated (see the Bailian usage test below);
+  // input_tokens must still be a finite non-negative number.
   const cases = [
-    { input_tokens: 10 }, // output_tokens missing
     { input_tokens: "10", output_tokens: 5 }, // non-numeric
     { input_tokens: -1, output_tokens: 5 }, // negative
     [], // not an object
@@ -919,7 +923,7 @@ test("compatible provider rejects malformed or incomplete usage", async () => {
           arguments: { claims: ["The patch is ready"], evidence: "The tests pass" },
         });
         assert.equal(result.isError, true);
-        assert.match(result.content[0].text, /usage must report finite non-negative input_tokens and output_tokens/);
+        assert.match(result.content[0].text, /usage must report finite non-negative input_tokens/);
       },
       compatibleEnv,
       { usage },
@@ -2836,4 +2840,397 @@ test("jev_verify scopes all questions by index, leaving directives in state only
     const body = payload(await client.callTool({ name: "jev_verify", arguments: { claims: ["Check A passed", directive], evidence: [{ text: "A failed" }, { text: "B passed" }] } }));
     assert.deepEqual(body.results.map(r => r.verdict), ["contradicted", "unsupported"]);
   });
+});
+
+// ── Compatible transport: Bailian decision-model usage, chunking, images ────
+
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const animalQuestion = {
+  animal: {
+    type: "choice",
+    instructions: "What is in the picture?",
+    criteria: { dog: "a dog", cat: "a cat", other: "something else" },
+  },
+};
+
+test("compatible provider tolerates usage without output_tokens", async () => {
+  // Bailian reports only usage.input_tokens: absence must not fail the call,
+  // and total_tokens, when given, yields the output count.
+  await withMock(
+    () => ({ p_proposition0: { noul: 0.1 } }),
+    async (client) => {
+      const result = await client.callTool({ name: "jev_noul", arguments: { propositions: ["Paris is the capital of France"] } });
+      assert.notEqual(result.isError, true);
+      assert.deepEqual(payload(result).usage, { input_tokens: 313, output_tokens: 0 });
+    },
+    compatibleEnv,
+    { usage: { input_tokens: 313, total_tokens: 313 } },
+  );
+  await withMock(
+    () => ({ p_proposition0: { noul: 0.9 } }),
+    async (client) => {
+      const result = await client.callTool({ name: "jev_noul", arguments: { propositions: ["Paris is the capital of France"] } });
+      assert.notEqual(result.isError, true);
+      assert.deepEqual(payload(result).usage, { input_tokens: 100, output_tokens: 30 });
+    },
+    compatibleEnv,
+    { usage: { input_tokens: 100, total_tokens: 130 } },
+  );
+  await withMock(
+    () => ({ p_proposition0: { noul: 0.9 } }),
+    async (client) => {
+      const result = await client.callTool({ name: "jev_noul", arguments: { propositions: ["Paris is the capital of France"] } });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /invalid response: usage must report finite non-negative input_tokens/);
+    },
+    compatibleEnv,
+    { usage: { total_tokens: 10 } },
+  );
+});
+
+test("jev_ask chunks questions past JEV_MCP_MAX_QUESTIONS_PER_REQUEST and merges answers and usage", async () => {
+  const questions = Object.fromEntries(
+    Array.from({ length: 18 }, (_, i) => [`q${i}`, { type: "noul", instructions: `Is item ${i} present?` }]),
+  );
+  await withMock(
+    (request) => Object.fromEntries(Object.keys(request.questions).map((id) => [id, { noul: 0.8 }])),
+    async (client, requests) => {
+      const result = await client.callTool({
+        name: "jev_ask",
+        arguments: { state: "items 0..17", questions, image: { url: "https://example.test/shot.png" } },
+      });
+      assert.notEqual(result.isError, true);
+      const body = payload(result);
+      assert.equal(requests.length, 2);
+      assert.equal(Object.keys(requests[0].body.questions).length, 16);
+      assert.equal(Object.keys(requests[1].body.questions).length, 2);
+      assert.deepEqual(Object.keys(requests[0].body.questions), questions && Object.keys(questions).slice(0, 16));
+      assert.equal(requests[0].body.state, "items 0..17");
+      assert.equal(requests[1].body.state, "items 0..17");
+      assert.deepEqual(requests[0].body.image, { url: "https://example.test/shot.png" });
+      assert.deepEqual(requests[1].body.image, { url: "https://example.test/shot.png" });
+      assert.deepEqual(Object.keys(body.answers).sort(), Object.keys(questions).sort());
+      assert.deepEqual(body.usage, { input_tokens: 20, output_tokens: 20 });
+      assert.equal(body.chunks, 2);
+    },
+    (port) => compatibleEnv(port, { JEV_MCP_MAX_QUESTIONS_PER_REQUEST: "16" }),
+  );
+});
+
+test("jev_ask passes image or images through to the compatible request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-mcp-test-"));
+  const png = join(dir, "shot.png");
+  writeFileSync(png, PNG_BYTES);
+  try {
+    await withMock(
+      (request) => ({ animal: pick("dog", Object.keys(request.questions.animal.criteria)) }),
+      async (client, requests) => {
+        const one = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look at the image.", questions: animalQuestion, image: { url: "https://example.test/dog.jpg" } },
+        });
+        assert.notEqual(one.isError, true);
+        assert.deepEqual(requests[0].body.image, { url: "https://example.test/dog.jpg" });
+        assert.equal(requests[0].body.images, undefined);
+        assert.equal(requests[0].body.assets, undefined);
+        assert.equal(payload(one).answers.animal.choice, "dog");
+
+        const many = await client.callTool({
+          name: "jev_ask",
+          arguments: {
+            state: "Two images.",
+            questions: animalQuestion,
+            images: [{ url: "https://example.test/a.png" }, { path: png }],
+          },
+        });
+        assert.notEqual(many.isError, true);
+        assert.equal(requests[1].body.image, undefined);
+        assert.deepEqual(requests[1].body.images, [
+          { url: "https://example.test/a.png" },
+          { url: `data:image/png;base64,${PNG_BYTES.toString("base64")}` },
+        ]);
+      },
+      compatibleEnv,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jev_ask sends each chunk only the assets its questions or the state reference", async () => {
+  const questions = {
+    q0: { type: "noul", instructions: { question: "Is the order pending?", screenshot: "first_page" } },
+    q1: { type: "noul", instructions: "Is item 1 present?" },
+    q2: { type: "noul", instructions: "Is item 2 present?" },
+    q3: { type: "noul", instructions: "Is item 3 present?" },
+    q4: { type: "noul", instructions: "Is item 4 present?" },
+    q5: { type: "noul", instructions: { question: "Is the parcel signed?", screenshot: "last_page" } },
+  };
+  const assets = {
+    first_page: { url: "https://example.test/first.png" },
+    shared_page: { url: "https://example.test/shared.png" },
+    last_page: { url: "https://example.test/last.png" },
+  };
+  await withMock(
+    (request) => Object.fromEntries(Object.keys(request.questions).map((id) => [id, { noul: 0.5 }])),
+    async (client, requests) => {
+      const result = await client.callTool({
+        name: "jev_ask",
+        arguments: { state: { ticket: "T-1", evidence: "shared_page" }, questions, assets },
+      });
+      assert.notEqual(result.isError, true);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(Object.keys(requests[0].body.assets).sort(), ["first_page", "shared_page"]);
+      assert.deepEqual(Object.keys(requests[1].body.assets).sort(), ["last_page", "shared_page"]);
+      assert.deepEqual(requests[0].body.assets.first_page, { type: "image", url: "https://example.test/first.png" });
+      assert.deepEqual(Object.keys(payload(result).answers).sort(), Object.keys(questions).sort());
+    },
+    (port) => compatibleEnv(port, { JEV_MCP_MAX_QUESTIONS_PER_REQUEST: "4" }),
+  );
+});
+
+test("jev_ask rejects unreferenced assets and over-cap question images before sending", async () => {
+  await withMock(
+    () => ({}),
+    async (client, requests) => {
+      const orphan = await client.callTool({
+        name: "jev_ask",
+        arguments: {
+          state: "x",
+          questions: { a: { type: "noul", instructions: "Is it true?" } },
+          assets: { orphan_page: { url: "https://example.test/a.png" } },
+        },
+      });
+      assert.equal(orphan.isError, true);
+      assert.match(orphan.content[0].text, /orphan_page/);
+      assert.match(orphan.content[0].text, /not referenced/);
+
+      const crowded = await client.callTool({
+        name: "jev_ask",
+        arguments: {
+          state: { a: "p1", b: "p2", c: "p3", d: "p4", e: "p5" },
+          questions: { a: { type: "noul", instructions: "Is it true?" } },
+          assets: Object.fromEntries(["p1", "p2", "p3", "p4", "p5"].map((id) => [id, { url: `https://example.test/${id}.png` }])),
+        },
+      });
+      assert.equal(crowded.isError, true);
+      assert.match(crowded.content[0].text, /sees 5 images; at most 4 per question/);
+      assert.equal(requests.length, 0);
+    },
+    compatibleEnv,
+  );
+});
+
+test("jev_ask reads local image paths after magic-byte checks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-mcp-test-"));
+  const png = join(dir, "shot.png");
+  const secrets = join(dir, "secrets.txt");
+  writeFileSync(png, PNG_BYTES);
+  writeFileSync(secrets, "not-an-image-sk-secret");
+  try {
+    await withMock(
+      (request) => ({ animal: pick("dog", Object.keys(request.questions.animal.criteria)) }),
+      async (client, requests) => {
+        const ok = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look", questions: animalQuestion, image: { path: png } },
+        });
+        assert.notEqual(ok.isError, true);
+        // Bailian's Token Plan endpoint rejects raw data_base64, so path inputs
+        // travel as a data: URL in `url` with the sniffed mime.
+        assert.deepEqual(requests[0].body.image, {
+          url: `data:image/png;base64,${PNG_BYTES.toString("base64")}`,
+        });
+
+        const inlineBase64 = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look", questions: animalQuestion, image: { data_base64: PNG_BYTES.toString("base64") } },
+        });
+        assert.notEqual(inlineBase64.isError, true);
+        assert.deepEqual(requests[1].body.image, {
+          url: `data:image/png;base64,${PNG_BYTES.toString("base64")}`,
+        });
+
+        const badBase64 = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look", questions: animalQuestion, image: { data_base64: Buffer.from("not an image").toString("base64") } },
+        });
+        assert.equal(badBase64.isError, true);
+        assert.match(badBase64.content[0].text, /data_base64 is not a PNG, JPEG, or WebP/);
+        assert.equal(requests.length, 2);
+
+        const bad = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look", questions: animalQuestion, image: { path: secrets } },
+        });
+        assert.equal(bad.isError, true);
+        assert.match(bad.content[0].text, /not a PNG, JPEG, or WebP/);
+        assert.ok(!bad.content[0].text.includes("not-an-image-sk-secret"));
+        assert.equal(requests.length, 2);
+      },
+      compatibleEnv,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jev_ask enforces JEV_MCP_IMAGE_ROOTS and the image size cap for path inputs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-mcp-test-"));
+  const allowed = join(dir, "allowed");
+  mkdirSync(allowed);
+  const inside = join(allowed, "shot.png");
+  const outside = join(dir, "outside.png");
+  writeFileSync(inside, PNG_BYTES);
+  writeFileSync(outside, PNG_BYTES);
+  const question = { a: { type: "noul", instructions: "Is it a dog?" } };
+  try {
+    await withMock(
+      () => ({}),
+      async (client, requests) => {
+        const rejected = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look", questions: question, image: { path: outside } },
+        });
+        assert.equal(rejected.isError, true);
+        assert.match(rejected.content[0].text, /JEV_MCP_IMAGE_ROOTS/);
+        assert.equal(requests.length, 0);
+      },
+      (port) => compatibleEnv(port, { JEV_MCP_IMAGE_ROOTS: allowed }),
+    );
+    await withMock(
+      () => ({}),
+      async (client, requests) => {
+        const tooBig = await client.callTool({
+          name: "jev_ask",
+          arguments: { state: "Look", questions: question, image: { path: inside } },
+        });
+        assert.equal(tooBig.isError, true);
+        assert.match(tooBig.content[0].text, /larger than 8 bytes/);
+        assert.equal(requests.length, 0);
+      },
+      (port) => compatibleEnv(port, { JEV_MCP_MAX_IMAGE_BYTES: "8" }),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("compatible provider surfaces a shape-checked error_code and request_id, never the upstream message", async () => {
+  await withMock(
+    {},
+    async (client) => {
+      const result = await client.callTool({
+        name: "jev_verify",
+        arguments: { claims: ["The patch is ready"], evidence: "The tests pass" },
+      });
+      assert.equal(result.isError, true);
+      assert.match(
+        result.content[0].text,
+        /Jev-compatible endpoint 400 \(ASSET_UNREFERENCED, request_id 0cd8d01b-a8c2-4ceb-9f11-f8dbc6a31d6b\)/,
+      );
+      assert.ok(!result.content[0].text.includes("compatible-test-key"));
+      assert.ok(!result.content[0].text.includes("InternalError"));
+    },
+    compatibleEnv,
+    {
+      status: 400,
+      raw: JSON.stringify({
+        code: "InvalidParameter",
+        error_code: "ASSET_UNREFERENCED",
+        message: "<400> InternalError.Algo.InvalidParameter compatible-test-key",
+        request_id: "0cd8d01b-a8c2-4ceb-9f11-f8dbc6a31d6b",
+      }),
+    },
+  );
+  await withMock(
+    {},
+    async (client) => {
+      const result = await client.callTool({
+        name: "jev_verify",
+        arguments: { claims: ["The patch is ready"], evidence: "The tests pass" },
+      });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Jev-compatible endpoint 400/);
+      assert.ok(!result.content[0].text.includes("compatible-test-key"));
+      assert.ok(!result.content[0].text.includes("request_id"));
+    },
+    compatibleEnv,
+    { status: 400, raw: JSON.stringify({ error_code: "compatible-test-key", request_id: "short" }) },
+  );
+  // OpenAI-style nested envelope (what Bailian returns via magpie): error.code is surfaced.
+  await withMock(
+    {},
+    async (client) => {
+      const result = await client.callTool({
+        name: "jev_verify",
+        arguments: { claims: ["The patch is ready"], evidence: "The tests pass" },
+      });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Jev-compatible endpoint 400 \(invalid_parameter_error\)/);
+      assert.ok(!result.content[0].text.includes("compatible-test-key"));
+      assert.ok(!result.content[0].text.includes("IMAGE_BASE64_INVALID"));
+    },
+    compatibleEnv,
+    {
+      status: 400,
+      raw: JSON.stringify({
+        error: {
+          message: "<400> InternalError.Algo.InvalidParameter: [IMAGE_BASE64_INVALID] compatible-test-key",
+          type: "invalid_request_error",
+          code: "invalid_parameter_error",
+        },
+      }),
+    },
+  );
+});
+
+test("jev_ask rejects unknown arguments and multiple image fields", async () => {
+  await withMock(
+    () => ({}),
+    async (client, requests) => {
+      const unknown = await client.callTool({
+        name: "jev_ask",
+        arguments: { state: "x", questions: { a: { type: "noul", instructions: "?" } }, bogus: true },
+      });
+      assert.equal(unknown.isError, true);
+
+      const both = await client.callTool({
+        name: "jev_ask",
+        arguments: {
+          state: "x",
+          questions: { a: { type: "noul", instructions: "?" } },
+          image: { url: "https://example.test/a.png" },
+          images: [{ url: "https://example.test/b.png" }],
+        },
+      });
+      assert.equal(both.isError, true);
+      assert.match(both.content[0].text, /at most one of image, images, assets/);
+      assert.equal(requests.length, 0);
+    },
+    compatibleEnv,
+  );
+});
+
+test("jev_noul shares images with every proposition", async () => {
+  await withMock(
+    (request) => Object.fromEntries(Object.keys(request.questions).map((id) => [id, { noul: 0.9 }])),
+    async (client, requests) => {
+      const result = await client.callTool({
+        name: "jev_noul",
+        arguments: {
+          propositions: ["The screenshot shows an error", "The error mentions disk"],
+          context: "ticket text",
+          images: [{ url: "https://example.test/shot.png" }],
+        },
+      });
+      assert.notEqual(result.isError, true);
+      const body = payload(result);
+      assert.equal(requests.length, 1);
+      assert.deepEqual(requests[0].body.images, [{ url: "https://example.test/shot.png" }]);
+      assert.equal(body.status, "ok");
+      assert.deepEqual(body.results.map((r) => r.label), ["likely", "likely"]);
+    },
+    compatibleEnv,
+  );
 });

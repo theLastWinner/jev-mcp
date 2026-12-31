@@ -5,12 +5,12 @@ mcpServers:
   jev:
     command: npx
     args: ["-y", "@jkudish/jev-mcp"]
-    includeTools: ["jev_verify", "jev_screen", "jev_find", "jev_rerank", "jev_classify", "jev_decide", "jev_compare", "jev_extract", "jev_audit", "jev_review", "jev_gate", "jev_noul"]
+    includeTools: ["jev_ask", "jev_verify", "jev_screen", "jev_find", "jev_rerank", "jev_classify", "jev_decide", "jev_compare", "jev_extract", "jev_audit", "jev_review", "jev_gate", "jev_noul"]
 ---
 
 # Jev
 
-Twelve tools built on TypeSafe's Jev. They return typed judgments and probabilities. The tools advise. You enforce policy.
+Thirteen tools built on TypeSafe's Jev. They return typed judgments and probabilities. The tools advise. You enforce policy.
 
 **Call the matching tool for verification and guardrail-class judgments — `jev_verify`, `jev_screen`, `jev_review`, `jev_gate` — even when the answer looks obvious from your own reading.** That is exactly the moment agents skip the call and get it wrong: the off-by-one that looked fine, the injection that read like instructions, the "tests pass" that did not. For semantic selection (`jev_find`, `jev_rerank`, `jev_classify`), prefer the tool whenever the choice is by meaning rather than by exact string; when a regex or an exact-match search decides it deterministically, use that instead.
 
@@ -21,6 +21,7 @@ Twelve tools built on TypeSafe's Jev. They return typed judgments and probabilit
 | `jev_screen` | About to put fetched or pasted text into agent context | Text is from a trusted local file |
 | `jev_verify` | A report, PR description, or brief makes claims with cited evidence | No evidence text exists to check against |
 | `jev_noul` | You need a calibrated probability for stated propositions | Claims must be tested strictly against evidence; use `jev_verify` |
+| `jev_ask` | Your own typed questions (choice / noul / score) that no other tool asks, or any judgment about images — `image` / `images` / `assets` (assets bind a screenshot to one question) | A purpose-built tool fits — prefer it; its question wording and parsing are already tuned |
 | `jev_find` | Picking the one best candidate by meaning: files, notes, lines | An exact string or pattern finds it; use rg |
 | `jev_rerank` | The full ordering matters: retrieval results, dedup triage, feed ranking | You only need the single best hit; use `jev_find` |
 | `jev_classify` | Labeling many items against a shared catalog | A regex or rule already decides it deterministically |
@@ -56,6 +57,7 @@ Twelve tools built on TypeSafe's Jev. They return typed judgments and probabilit
 
 - By default, inputs leave your environment for your configured judgment provider (TypeSafe direct is the default; alternatives exist — see the package README). Do not send secrets, credentials, or private source unless policy allows it.
 - Send only the evidence needed for the decision. Text is truncated per tool (limits in [`reference/tools.md`](reference/tools.md)), so chunk deliberately rather than hoping the tail survives.
+- Images: pass `url` or a local `path` to `jev_ask` (or `images` on `jev_noul`) — never inline base64 in the call; the bytes stay out of the conversation. At most 4 images are visible to any one question, and each upstream batch re-sends shared images, so keep question counts per image small.
 - Every successful result that called the model reports token usage. Report usage when cost matters. Judgments are signals, not proof — Jev can be wrong even at high confidence.
 
 ## See also

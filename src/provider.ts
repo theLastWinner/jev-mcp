@@ -3,8 +3,10 @@
 // speak the {state, questions} / answers contract; URL, auth, and model slugs
 // differ. Proxies add hops, so direct TypeSafe remains the recommended default.
 
+import { readFile, stat } from "node:fs/promises";
+import { resolve as resolvePath, sep } from "node:path";
 import { ask, openrouterJevModel, resolveTransport, type JevTransport, type JevTransportReply } from "@jkudish/jev-agent-tools";
-import { isRecord } from "./lib.js";
+import { isRecord, MAX_ASSETS_PER_REQUEST, MAX_IMAGES_PER_QUESTION } from "./lib.js";
 
 export type JevProvider = "typesafe" | "openrouter" | "cloudflare" | "vercel" | "compatible";
 
@@ -13,6 +15,25 @@ export interface AskResult {
   usage: { input_tokens: number; output_tokens: number };
   provider: JevProvider;
   model: string;
+  /** Upstream request id (last chunk) when the endpoint reports a well-formed one. */
+  request_id?: string;
+  /** Upstream requests made; > 1 when questions exceeded the per-request cap. */
+  chunks?: number;
+}
+
+/** One image on the wire: a URL (http(s) or data: URL) or raw base64 bytes. */
+export type JevImageInput = { url?: string; data_base64?: string; path?: string };
+export type JevAssetInput = JevImageInput & { type?: "image" };
+
+/**
+ * Optional images for the compatible (System One) transport. At most one of
+ * image (one shared image), images (shared list), assets (per-question via id
+ * references in state or a question's string values).
+ */
+export interface JevMedia {
+  image?: JevImageInput;
+  images?: JevImageInput[];
+  assets?: Record<string, JevAssetInput>;
 }
 
 const X_TITLE = "jev-mcp";
@@ -258,11 +279,232 @@ function resolve(env: NodeJS.ProcessEnv): JevProvider {
   return resolveTransport({ ...env, JEV_PROVIDER: explicit || "auto" }).name as JevProvider;
 }
 
+// ── Compatible transport: Bailian decision-model support ─────────────────────
+// Bailian's decision-model speaks the same System One contract but caps a
+// request at 16 questions, omits usage.output_tokens, and accepts images via
+// the top-level image / images / assets fields (mutually exclusive). These
+// helpers keep that provider-specific behavior inside the compatible branch.
+
+/** Questions per upstream request; 0 (default) keeps one request, as upstream does. */
+const MAX_QUESTIONS_PER_REQUEST = positiveIntFromEnv("JEV_MCP_MAX_QUESTIONS_PER_REQUEST", 0);
+/** Ceiling for images read from disk (path inputs); inline base64 is estimated at 3/4 length. */
+const MAX_IMAGE_BYTES = positiveIntFromEnv("JEV_MCP_MAX_IMAGE_BYTES", 10 * 1024 * 1024);
+/** Optional ';'-separated directory allowlist for path inputs; unset allows any path. */
+const IMAGE_ROOTS = (process.env.JEV_MCP_IMAGE_ROOTS ?? "")
+  .split(";")
+  .map((root) => root.trim())
+  .filter(Boolean);
+
+const SAFE_ERROR_CODE = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
+const SAFE_REQUEST_ID = /^[A-Za-z0-9-]{8,64}$/;
+
+/**
+ * Shape-checked failure detail from a System One error body: only an
+ * underscore/alphanumeric error code (also nested at error.code) and a
+ * hyphenated request id may be echoed. sk- API keys carry hyphens and cannot
+ * match the code shape, the result is still secret-redacted, and `message` is
+ * never surfaced.
+ */
+function compatibleErrorDetail(bodyText: string): string {
+  try {
+    const body = JSON.parse(bodyText);
+    if (!isRecord(body)) return "";
+    const nested = isRecord(body.error) ? body.error : {};
+    const code = [body.error_code, body.code, nested.code].find(
+      (value): value is string => typeof value === "string" && SAFE_ERROR_CODE.test(value),
+    );
+    const requestId = typeof body.request_id === "string" && SAFE_REQUEST_ID.test(body.request_id) ? body.request_id : "";
+    const parts = [code, requestId && `request_id ${requestId}`].filter(Boolean);
+    return parts.length > 0 ? ` (${parts.join(", ")})` : "";
+  } catch {
+    return "";
+  }
+}
+
+function sniffImageMime(bytes: Uint8Array): string | null {
+  const at = (i: number) => bytes[i];
+  if (bytes.length >= 8 && at(0) === 0x89 && at(1) === 0x50 && at(2) === 0x4e && at(3) === 0x47 &&
+      at(4) === 0x0d && at(5) === 0x0a && at(6) === 0x1a && at(7) === 0x0a) return "image/png";
+  if (bytes.length >= 3 && at(0) === 0xff && at(1) === 0xd8 && at(2) === 0xff) return "image/jpeg";
+  if (bytes.length >= 12 && at(0) === 0x52 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x46 &&
+      at(8) === 0x57 && at(9) === 0x45 && at(10) === 0x42 && at(11) === 0x50) return "image/webp";
+  return null;
+}
+
+const comparablePath = (p: string): string => {
+  const absolute = resolvePath(p);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+};
+
+/**
+ * Read a local image for a `path` input. Only bytes that sniff as PNG, JPEG,
+ * or WebP are encoded (so a path cannot exfiltrate arbitrary files), and the
+ * error never includes file content.
+ */
+async function readImageFile(filePath: string, where: string): Promise<string> {
+  const target = comparablePath(filePath);
+  if (IMAGE_ROOTS.length > 0) {
+    const inside = IMAGE_ROOTS.some((root) => {
+      const base = comparablePath(root);
+      return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep);
+    });
+    if (!inside) throw new Error(`${where}: path is outside JEV_MCP_IMAGE_ROOTS.`);
+  }
+  let bytes: Buffer;
+  try {
+    const info = await stat(target);
+    if (!info.isFile()) throw new Error("not a file");
+    if (info.size > MAX_IMAGE_BYTES) throw new Error(`larger than ${MAX_IMAGE_BYTES} bytes`);
+    bytes = await readFile(target);
+  } catch (error) {
+    throw new Error(`${where}: cannot read image (${(error as Error).message}).`);
+  }
+  if (bytes.byteLength > MAX_IMAGE_BYTES) throw new Error(`${where}: image is larger than ${MAX_IMAGE_BYTES} bytes.`);
+  const mime = sniffImageMime(bytes);
+  if (!mime) throw new Error(`${where}: file is not a PNG, JPEG, or WebP image.`);
+  return imageDataUrl(mime, bytes.toString("base64"));
+}
+
+function imageDataUrl(mime: string, base64: string): string {
+  return `data:${mime};base64,${base64}`;
+}
+
+type WireImage = { url: string };
+
+async function resolveImageInput(input: unknown, where: string): Promise<WireImage> {
+  if (!isRecord(input)) throw new Error(`${where}: expected an image object with url, data_base64, or path.`);
+  const given = (["url", "data_base64", "path"] as const).filter((key) => input[key] !== undefined);
+  if (given.length !== 1) throw new Error(`${where}: give exactly one of url, data_base64, path.`);
+  if (input.url !== undefined) {
+    if (typeof input.url !== "string" || input.url.trim() === "") throw new Error(`${where}: url must be a non-empty string.`);
+    return { url: input.url };
+  }
+  if (input.data_base64 !== undefined) {
+    if (typeof input.data_base64 !== "string" || input.data_base64.trim() === "") {
+      throw new Error(`${where}: data_base64 must be a non-empty string.`);
+    }
+    if (Math.floor((input.data_base64.length * 3) / 4) > MAX_IMAGE_BYTES) {
+      throw new Error(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes.`);
+    }
+    // Bailian's Token Plan endpoint rejects the raw data_base64 field with
+    // IMAGE_BASE64_INVALID; the same bytes as a data: URL succeed, so sniff
+    // the mime from the head and send the data URL in `url`.
+    const mime = sniffImageMime(Buffer.from(input.data_base64.slice(0, 24), "base64"));
+    if (!mime) throw new Error(`${where}: data_base64 is not a PNG, JPEG, or WebP image.`);
+    return { url: imageDataUrl(mime, input.data_base64) };
+  }
+  if (typeof input.path !== "string" || input.path.trim() === "") throw new Error(`${where}: path must be a non-empty string.`);
+  return { url: await readImageFile(input.path, where) };
+}
+
+function collectStrings(value: unknown, out: Set<string>): void {
+  if (typeof value === "string") {
+    out.add(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out);
+  } else if (isRecord(value)) {
+    for (const item of Object.values(value)) collectStrings(item, out);
+  }
+}
+
+/** Bailian binds an asset by exact full-string match of its id in state or a question. */
+function referencedAssetIds(assetIds: string[], ...scopes: unknown[]): Set<string> {
+  const strings = new Set<string>();
+  for (const scope of scopes) collectStrings(scope, strings);
+  return new Set(assetIds.filter((id) => strings.has(id)));
+}
+
+type ResolvedMedia =
+  | { kind: "image"; image: WireImage }
+  | { kind: "images"; images: WireImage[] }
+  | {
+      kind: "assets";
+      assets: Record<string, { type: "image" } & WireImage>;
+      assetIds: string[];
+      stateRefs: Set<string>;
+    };
+
+async function resolveMedia(
+  media: JevMedia | undefined,
+  state: unknown,
+  questions: Record<string, unknown>,
+): Promise<ResolvedMedia | null> {
+  if (!media || !isRecord(media)) return null;
+  const fields = (["image", "images", "assets"] as const).filter((key) => media[key] !== undefined);
+  if (fields.length === 0) return null;
+  if (fields.length > 1) throw new Error("Send at most one of image, images, or assets.");
+
+  if (media.image !== undefined) {
+    return { kind: "image", image: await resolveImageInput(media.image, "image") };
+  }
+  if (media.images !== undefined) {
+    if (!Array.isArray(media.images) || media.images.length === 0) throw new Error("images must be a non-empty array.");
+    if (media.images.length > MAX_IMAGES_PER_QUESTION) {
+      throw new Error(
+        `images has ${media.images.length} entries; at most ${MAX_IMAGES_PER_QUESTION} images are visible to each question.`,
+      );
+    }
+    const images: WireImage[] = [];
+    for (let i = 0; i < media.images.length; i++) {
+      images.push(await resolveImageInput(media.images[i], `images[${i}]`));
+    }
+    return { kind: "images", images };
+  }
+
+  const inputAssets = media.assets;
+  if (!isRecord(inputAssets)) throw new Error("assets must be an object mapping asset ids to images.");
+  const assetIds = Object.keys(inputAssets);
+  if (assetIds.length > MAX_ASSETS_PER_REQUEST) {
+    throw new Error(`assets has ${assetIds.length} entries; at most ${MAX_ASSETS_PER_REQUEST} per request.`);
+  }
+  const assets: Record<string, { type: "image" } & WireImage> = {};
+  for (const id of assetIds) {
+    if (id.trim() === "") throw new Error("assets has an empty asset id.");
+    const raw = inputAssets[id];
+    if (isRecord(raw) && raw.type !== undefined && raw.type !== "image") {
+      throw new Error(`assets.${id}: type must be "image" when present.`);
+    }
+    assets[id] = { type: "image", ...(await resolveImageInput(raw, `assets.${id}`)) };
+  }
+  const stateRefs = referencedAssetIds(assetIds, state);
+  for (const [qid, question] of Object.entries(questions)) {
+    const refs = new Set([...stateRefs, ...referencedAssetIds(assetIds, question)]);
+    if (refs.size > MAX_IMAGES_PER_QUESTION) {
+      throw new Error(
+        `question "${qid}" sees ${refs.size} images; at most ${MAX_IMAGES_PER_QUESTION} per question.`,
+      );
+    }
+  }
+  const referenced = new Set([...stateRefs, ...referencedAssetIds(assetIds, questions)]);
+  const unreferenced = assetIds.filter((id) => !referenced.has(id));
+  if (unreferenced.length > 0) {
+    throw new Error(
+      `assets ${unreferenced.map((id) => `"${id}"`).join(", ")} are not referenced by state or any question; ` +
+        "reference an asset id as an exact string value, or omit the asset.",
+    );
+  }
+  return { kind: "assets", assets, assetIds, stateRefs };
+}
+
+/** The media fields one chunk sends: shared media ride along; assets shrink to that chunk's references. */
+function mediaForBatch(media: ResolvedMedia | null, batch: Record<string, unknown>): Record<string, unknown> {
+  if (!media) return {};
+  if (media.kind === "image") return { image: media.image };
+  if (media.kind === "images") return { images: media.images };
+  const refs = new Set([...media.stateRefs, ...referencedAssetIds(media.assetIds, batch)]);
+  const assets: Record<string, unknown> = {};
+  for (const id of media.assetIds) {
+    if (refs.has(id)) assets[id] = media.assets[id];
+  }
+  return Object.keys(assets).length > 0 ? { assets } : {};
+}
+
 export async function askJev(
   state: unknown,
   questions: Record<string, unknown>,
   model: string,
   signal?: AbortSignal,
+  media?: JevMedia,
 ): Promise<AskResult> {
   const provider = resolve(process.env);
 
@@ -360,50 +602,83 @@ export async function askJev(
   if (provider === "compatible") {
     const deadline = deadlineSignal(signal, REQUEST_TIMEOUT_MS);
     try {
-      const response = await fetchWithResilience(process.env.JEV_API_BASE_URL!, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.JEV_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ model, state, questions }),
-      }, deadline);
-      const bodyText = await readBodyBounded(response, deadline);
-      if (!response.ok) {
-        // Client-visible errors stay fixed-string: provider name and numeric
-        // status only — a reflecting proxy can echo nothing back through them.
-        throw new Error(`Jev-compatible endpoint ${response.status}`);
+      const resolvedMedia = await resolveMedia(media, state, questions);
+      const ids = Object.keys(questions);
+      const batchSize = MAX_QUESTIONS_PER_REQUEST > 0 ? MAX_QUESTIONS_PER_REQUEST : Math.max(ids.length, 1);
+      const batches: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < ids.length; i += batchSize) {
+        batches.push(Object.fromEntries(ids.slice(i, i + batchSize).map((id) => [id, questions[id]])));
       }
-      let body: unknown;
-      try {
-        body = JSON.parse(bodyText);
-      } catch {
-        body = null; // parse failures never retry; surface as invalid response
-      }
+      if (batches.length === 0) batches.push({});
+
+      const answers: Record<string, any> = {};
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let replyModel = model;
+      let lastRequestId: string | undefined;
+
+      for (const batch of batches) {
+        const response = await fetchWithResilience(process.env.JEV_API_BASE_URL!, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${process.env.JEV_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ model, state, questions: batch, ...mediaForBatch(resolvedMedia, batch) }),
+        }, deadline);
+        const bodyText = await readBodyBounded(response, deadline);
+        if (!response.ok) {
+          // Client-visible errors stay fixed-string apart from a shape-checked
+          // error code and request id — a reflecting proxy can echo nothing back
+          // through them, and the upstream message is never surfaced.
+          throw new Error(
+            redactSecret(
+              `Jev-compatible endpoint ${response.status}${compatibleErrorDetail(bodyText)}`,
+              process.env.JEV_API_KEY ?? "",
+            ),
+          );
+        }
+        let body: unknown;
+        try {
+          body = JSON.parse(bodyText);
+        } catch {
+          body = null; // parse failures never retry; surface as invalid response
+        }
         const invalid = (why: string) => new Error(`Jev-compatible endpoint returned an invalid response: ${why}`);
         if (!isRecord(body)) throw invalid("expected a JSON object.");
         if (!isRecord(body.answers)) throw invalid("expected an answers object.");
         // Envelope shape is validated here; per-question answer validity is the
         // tools' job. Each tool fails closed under its invalid_response contract,
         // so a missing or malformed answer can never reach tool-level defaults.
-        let inputTokens = 0;
-        let outputTokens = 0;
+        const tokenCount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
         if (body.usage !== undefined && body.usage !== null) {
-      const tokenCount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
-      if (!isRecord(body.usage) || !tokenCount(body.usage.input_tokens) || !tokenCount(body.usage.output_tokens)) {
-        throw invalid("usage must report finite non-negative input_tokens and output_tokens.");
-      }
-      inputTokens = body.usage.input_tokens;
-      outputTokens = body.usage.output_tokens;
+          if (!isRecord(body.usage) || !tokenCount(body.usage.input_tokens)) {
+            throw invalid("usage must report finite non-negative input_tokens.");
+          }
+          inputTokens += body.usage.input_tokens;
+          // Some System One deployments (Bailian) omit output_tokens: derive it
+          // from total_tokens when present, otherwise count zero output tokens.
+          if (tokenCount(body.usage.output_tokens)) {
+            outputTokens += body.usage.output_tokens;
+          } else if (tokenCount(body.usage.total_tokens) && body.usage.total_tokens >= body.usage.input_tokens) {
+            outputTokens += body.usage.total_tokens - body.usage.input_tokens;
+          }
         }
         if (body.model !== undefined && body.model !== null && typeof body.model !== "string") {
-      throw invalid("model must be absent or a string.");
+          throw invalid("model must be absent or a string.");
         }
+        Object.assign(answers, body.answers);
+        if (typeof body.model === "string") replyModel = body.model;
+        if (typeof body.request_id === "string" && SAFE_REQUEST_ID.test(body.request_id)) lastRequestId = body.request_id;
+      }
+
       return {
-        answers: body.answers,
+        answers,
         usage: { input_tokens: inputTokens, output_tokens: outputTokens },
         provider,
-        model: typeof body.model === "string" ? body.model : model,
+        model: replyModel,
+        ...(lastRequestId ? { request_id: lastRequestId } : {}),
+        chunks: batches.length,
       };
     } finally {
       deadline.dispose();

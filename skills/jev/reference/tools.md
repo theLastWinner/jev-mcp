@@ -2,6 +2,17 @@
 
 One block per tool: arguments that matter, output shape, defaults, limits, failure modes. Argument names are exact — unknown or misspelled arguments are rejected, not dropped. The live MCP tool schema in your client is the complete, current call shape; this reference is the working map.
 
+## jev_ask
+
+Ask arbitrary typed questions (choice / noul / score) about one state, optionally with images.
+
+- Input: `state` (string, object, or array); `questions` — id → `{type, instructions?, criteria?}`, at most 64. `choice` criteria is an option → description map (1–255), `score` is an ordered array of levels (2–255, 3–7 recommended), `noul` takes an optional `{true, false}` map.
+- Images (at most one field): `image` (one shared image), `images` (up to 4 shared images), or `assets` (id → image, up to 16; bind by writing the id as an exact string value in `state` for every question, or in that question's `instructions` / `criteria` for that question alone — every asset must be referenced).
+- Image source: `{url}` (public HTTP(S) URL or `data:` URL), `{path}` (local PNG/JPEG/WebP; magic-byte and size checked), or `{data_base64}`. Prefer `url` or `path`; never inline base64 in the call.
+- Output: `answers` keyed by question id — `choice` with `probabilities` and `confidence`, `noul` (P(yes)), or `score` with `legend`, `probabilities`, and `confidence` — plus `usage`, `chunks` (upstream requests made), and `request_id` when the provider reports one.
+- Limits: at most 4 images visible to any one question; at most 16 assets per request; on gateways with a 16-question cap, batches are split automatically and usage grows with the batch count. HTTP errors surface a shape-checked code (e.g. `invalid_parameter_error`) and request id only.
+- Probabilities are calibrated judgments, not facts; the caller keeps the final decision.
+
 ## jev_screen
 
 Screen text before it enters agent context: prompt injection, substance, and task relevance.
@@ -26,7 +37,7 @@ Test claims against supplied evidence.
 
 Calibrated probability per stated proposition, batched.
 
-- Input: `propositions[]` (each a single testable statement); optional `context` (document or evidence items; when omitted, model knowledge applies); `auto_accept` (default 0.85, must exceed 0.5).
+- Input: `propositions[]` (each a single testable statement); optional `context` (document or evidence items; when omitted, model knowledge applies); optional `images[]` (up to 4 shared PNG/JPEG/WebP images, each `{url}` or a local `{path}`; every proposition sees every image); `auto_accept` (default 0.85, must exceed 0.5).
 - Output: `results[]` with `probability` and `label` per proposition — `likely` (p ≥ auto_accept), `unlikely` (p + auto_accept ≤ 1), or `uncertain` between them — plus `auto` (label !== uncertain) and `thresholds`.
 - Low probability means likely-not-true, not merely unevidenced; evidence-relation judgments (including silence) belong to `jev_verify`.
 - Limits: 64 propositions, 2,000 chars each, 150,000 chars of propositions + context in total.

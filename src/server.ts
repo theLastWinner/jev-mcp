@@ -3,6 +3,7 @@
 // Purpose-built tools instead of a raw API passthrough — the question
 // design lives here so every agent thread gets well-formed judgments:
 //
+//   jev_ask      — arbitrary typed questions about a state, with optional images
 //   jev_verify   — check claims against evidence (citation-check pattern)
 //   jev_screen   — guardrail fetched/external text before it enters context
 //   jev_noul     — calibrated probability for stated propositions
@@ -40,6 +41,9 @@ import {
   MAX_REQUIREMENTS,
   MAX_CANDIDATES,
   MAX_CANDIDATE_CHARS,
+  MAX_ASK_QUESTIONS,
+  MAX_ASSETS_PER_REQUEST,
+  MAX_IMAGES_PER_QUESTION,
   PROBABILITY_SUM_TOLERANCE,
   SCORE_MEAN_TOLERANCE,
   MAX_GATE_CLAIMS,
@@ -112,10 +116,15 @@ export function createServer(): McpServer {
   return server;
 }
 
-import { askJev as askProvider } from "./provider.js";
+import { askJev as askProvider, type JevMedia } from "./provider.js";
 
-async function askJev(state: unknown, questions: Record<string, unknown>, signal?: AbortSignal) {
-  const result = await askProvider(state, questions, MODEL, signal);
+async function askJev(
+  state: unknown,
+  questions: Record<string, unknown>,
+  signal?: AbortSignal,
+  media?: JevMedia,
+) {
+  const result = await askProvider(state, questions, MODEL, signal, media);
   // The typesafe SDK transport returns unchecked `answers: any`; a null or
   // non-object envelope must not crash tools that index it. Normalize once
   // here so every tool takes the same {}-to-invalid_response path. The
@@ -163,6 +172,120 @@ const candidatesSchema = z
   .min(1)
   .max(MAX_CANDIDATES)
   .describe(`Candidates to search. Up to ${MAX_CANDIDATES} in one call; texts are truncated at ${MAX_CANDIDATE_CHARS} chars.`);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// jev_ask
+// ─────────────────────────────────────────────────────────────────────────────
+const imageInputSchema = strictShape({
+  url: z
+    .string()
+    .min(1)
+    .describe("Public http(s) image URL, or a data:image/...;base64,... data URL. Use this or path, never inline base64 in the call.")
+    .optional(),
+  data_base64: z.string().min(1).describe("Raw base64 image bytes without the data: prefix.").optional(),
+  path: z
+    .string()
+    .min(1)
+    .describe("Path to a local PNG, JPEG, or WebP file; the server reads and encodes it, so the image never enters the conversation.")
+    .optional(),
+});
+
+const assetInputSchema = strictShape({
+  type: z.literal("image").optional().describe('Always "image"; implied and added on the wire.'),
+  url: z.string().min(1).describe("Public http(s) image URL, or a data:image/...;base64,... data URL.").optional(),
+  data_base64: z.string().min(1).describe("Raw base64 image bytes without the data: prefix.").optional(),
+  path: z.string().min(1).describe("Path to a local PNG, JPEG, or WebP file; the server reads and encodes it.").optional(),
+});
+
+const askQuestionSchema = strictShape({
+  type: z.enum(["choice", "noul", "score"]).describe("choice: pick one option; noul: yes/no probability; score: ordinal level."),
+  instructions: z
+    .union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())])
+    .optional()
+    .describe("What the question asks. With assets, a string value equal to an asset id binds that image to this question."),
+  criteria: z
+    .union([z.record(z.string(), z.string()), z.array(z.string())])
+    .optional()
+    .describe(
+      "choice: option → description map (1–255); noul: optional {true, false} map; score: ordered level descriptions, least first (2–255, 3–7 recommended).",
+    ),
+});
+
+tools.registerTool(
+  "jev_ask",
+  {
+    title: "Ask typed questions about a state, optionally with images",
+    description:
+      "Ask arbitrary typed questions (choice / noul / score) about one state in a single System One request. " +
+      "Use it for judgments the other jev tools do not cover, and for anything about images: one shared image, " +
+      "shared images, or per-question images bound through assets. Pass images as a URL or a local path — " +
+      "never inline base64, which would flood your context. Answers are calibrated probabilities, not facts; " +
+      "the caller keeps the final decision.",
+    inputSchema: strictShape({
+      state: z
+        .union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())])
+        .describe("What to judge: text, a structured object, or an array of items."),
+      questions: z
+        .record(z.string().min(1).max(100), askQuestionSchema)
+        .describe(`Question id → typed question. Up to ${MAX_ASK_QUESTIONS} questions per call.`),
+      image: imageInputSchema.optional().describe("One image visible to every question. Use at most one of image, images, assets."),
+      images: z
+        .array(imageInputSchema)
+        .min(1)
+        .max(MAX_IMAGES_PER_QUESTION)
+        .optional()
+        .describe(`Images visible to every question (max ${MAX_IMAGES_PER_QUESTION}, PNG/JPEG/WebP). Use url or path.`),
+      assets: z
+        .record(z.string().min(1).max(100), assetInputSchema)
+        .optional()
+        .describe(
+          `Asset id → image (max ${MAX_ASSETS_PER_REQUEST}). Bind an asset by writing its id as an exact string value in state ` +
+            "(visible to every question) or in a question's instructions/criteria (that question only). Every asset must be referenced.",
+        ),
+    }),
+  },
+  async ({ state, questions, image, images, assets }, ctx) => {
+    const ids = Object.keys(questions);
+    if (ids.length === 0) throw new Error("questions must name at least one question.");
+    if (ids.length > MAX_ASK_QUESTIONS) {
+      throw new Error(`questions has ${ids.length} entries; at most ${MAX_ASK_QUESTIONS} per call. Split the batch.`);
+    }
+    if ([image, images, assets].filter((value) => value !== undefined).length > 1) {
+      throw new Error("Use at most one of image, images, assets.");
+    }
+    for (const [id, question] of Object.entries(questions)) {
+      if (question.type === "choice" && (!isRecord(question.criteria) || Object.keys(question.criteria).length === 0)) {
+        throw new Error(`question "${id}": choice needs criteria as an option → description map.`);
+      }
+      if (question.type === "score" && (!Array.isArray(question.criteria) || question.criteria.length < 2)) {
+        throw new Error(`question "${id}": score needs criteria as an ordered array of at least 2 levels.`);
+      }
+      if (question.type === "noul" && question.criteria !== undefined && !isRecord(question.criteria)) {
+        throw new Error(`question "${id}": noul criteria, when given, are a {true, false} map.`);
+      }
+    }
+
+    const media: JevMedia | undefined =
+      image || images || assets
+        ? { ...(image ? { image } : {}), ...(images ? { images } : {}), ...(assets ? { assets } : {}) }
+        : undefined;
+    const { answers, usage, provider, model, request_id, chunks } = await askJev(
+      state,
+      questions,
+      ctx.mcpReq.signal,
+      media,
+    );
+    return text({
+      tool: "jev_ask",
+      model,
+      provider,
+      answers,
+      usage,
+      ...(request_id ? { request_id } : {}),
+      ...(chunks ? { chunks } : {}),
+    });
+  },
+);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // jev_verify
@@ -424,9 +547,17 @@ tools.registerTool(
         .describe(
           "Decisiveness threshold: probability at or above this marks the proposition likely, at or below (1 - this) unlikely, between them uncertain. Must exceed 0.5. Default 0.85.",
         ),
+      images: z
+        .array(imageInputSchema)
+        .min(1)
+        .max(MAX_IMAGES_PER_QUESTION)
+        .optional()
+        .describe(
+          `Optional images the propositions are judged against (max ${MAX_IMAGES_PER_QUESTION}, PNG/JPEG/WebP): pass a URL or a local path, never inline base64. Every proposition sees every image.`,
+        ),
     }),
   },
-  async ({ propositions, context: rawContext, auto_accept }, ctx) => {
+  async ({ propositions, context: rawContext, auto_accept, images }, ctx) => {
     const autoAccept = auto_accept ?? 0.85;
 
     const contextItems =
@@ -458,7 +589,12 @@ tools.registerTool(
     }
 
     const state = { propositions: items, context: contextItems.length ? contextItems : null };
-    const { answers, usage, provider, model } = await askJev(state, questions, ctx.mcpReq.signal);
+    const { answers, usage, provider, model } = await askJev(
+      state,
+      questions,
+      ctx.mcpReq.signal,
+      images ? { images } : undefined,
+    );
 
     const rows = items.map((p) => ({
       id: p.id,

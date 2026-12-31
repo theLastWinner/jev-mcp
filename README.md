@@ -9,8 +9,9 @@
 
 Fast, cheap, typed judgments from TypeSafe's Jev model, as MCP tools.
 
-Give your agent twelve judgment tools:
+Give your agent thirteen judgment tools:
 
+- `jev_ask` asks your own typed questions about a state, optionally with images.
 - `jev_verify` checks claims against evidence.
 - `jev_screen` judges content before it enters context.
 - `jev_noul` returns a calibrated probability for a stated proposition.
@@ -151,7 +152,7 @@ The server itself speaks plain HTTP: terminate TLS at a reverse proxy or load ba
 
 The `jev-mcp` bin boots a transport when run; importing the package never does. To run the tools in-process (an agent hook, a larger server, a test harness):
 
-- `import { createServer } from "@jkudish/jev-mcp"` — side-effect-free: it registers the tools and exports a `createServer()` that returns a fresh `McpServer` wired with all twelve, without starting stdio or HTTP. Connect your own transport to it; the stateless HTTP path in this package uses the same factory. `@jkudish/jev-mcp/server` is an explicit alias for the same entry.
+- `import { createServer } from "@jkudish/jev-mcp"` — side-effect-free: it registers the tools and exports a `createServer()` that returns a fresh `McpServer` wired with all thirteen, without starting stdio or HTTP. Connect your own transport to it; the stateless HTTP path in this package uses the same factory. `@jkudish/jev-mcp/server` is an explicit alias for the same entry.
 - `MODEL` is exported alongside it, resolved from `JEV_MCP_MODEL` at import time (default `jev-latest`), so embedders report the same model the CLI serves.
 - The package now declares `exports`, so deep imports like `@jkudish/jev-mcp/dist/index.js` no longer resolve. Before the exports map, importing that path booted a transport inside the importer's process — the trap `/server` and the safe root entry replace. `dist/index.js` remains the bin and still boots when executed.
 
@@ -258,12 +259,21 @@ Missing or malformed required answers return an error branch:
 - `block_at` (default `0.75`) and `review_at` (default `0.25`) are thresholds on the injection probability. Both are parameters.
 - Pattern from the [guardrails cookbook](https://docs.typesafe.ai/cookbooks/llm_guardrails).
 
+### jev_ask
+
+Ask your own typed questions (`choice` / `noul` / `score`) about one state, optionally with images. Use it for judgments no other tool covers, and for anything about images.
+
+- `state`: text, an object, or an array; `questions`: id → `{type, instructions?, criteria?}`, at most 64.
+- Images, at most one field: `image` (one shared image), `images` (up to 4 shared), or `assets` (id → image, up to 16; bind an asset by an exact string value in `state` for every question or in a question's `instructions` / `criteria` for that question alone — every asset must be referenced). Each image is `{url}`, `{path}` (local PNG/JPEG/WebP, magic-byte checked) or `{data_base64}`; prefer `url` or `path` so image bytes stay out of the conversation.
+- Results carry `answers`, `usage`, `chunks` (upstream requests made), and `request_id` when reported. See [Alibaba Cloud Bailian](#alibaba-cloud-bailian-decision-model-images-16-question-batches) for the provider limits.
+
 ### jev_noul
 
 Calibrated probability for propositions you state, in one batched call. Use it when you need a bare "how likely is this" rather than a relation to evidence.
 
 - `propositions`: up to 64 per call, 2000 chars each; a combined 150,000-character proposition-plus-context budget guards request size.
 - `context` is optional. Supplied context informs the judgment but is not a proof guarantee; without it, the model's own knowledge applies. To test claims strictly against evidence, including whether the evidence is merely silent, use [jev_verify](#jev_verify).
+- `images` is optional: up to 4 shared PNG/JPEG/WebP images (each `{url}` or a local `{path}`) that every proposition is judged against.
 - Each result carries `probability` plus a `label`: `likely` (at or above `auto_accept`), `unlikely` (at or below `1 - auto_accept`), or `uncertain` between them. `auto` means the label stands without review, in either direction.
 - `auto_accept` must exceed 0.5; default `0.85`. A missing or malformed answer fails closed with `invalid_response` and no label.
 
@@ -772,6 +782,9 @@ The built-ins stay limited to major providers. The no-code extension path here i
 | `JEV_MCP_MAX_ATTEMPTS` | `3` | Total attempts per request (clamped 1..6) on the fetch-based transports; retries happen only on 408, 409, 429, and 500 through 599. |
 | `JEV_OPENROUTER_BASE_URL` | `https://openrouter.ai/api` | Override the OpenRouter API root (the `/alpha/decisions` path is appended; a trailing slash is tolerated). |
 | `JEV_CLOUDFLARE_BASE_URL` | `https://api.cloudflare.com/client/v4` | Override the Cloudflare API root (`/accounts/<id>/ai/run` is appended; a trailing slash is tolerated). |
+| `JEV_MCP_MAX_QUESTIONS_PER_REQUEST` | `0` | Compatible transport only: questions per upstream request. `0` sends every question in one request (upstream behavior); set `16` for Bailian decision-model, which caps a request at 16 questions. Larger batches are split, and answers, usage counts, and the last `request_id` are merged. |
+| `JEV_MCP_MAX_IMAGE_BYTES` | `10485760` | Compatible transport only: ceiling for images read from local `path` inputs, and the estimated decoded size of inline `data_base64` inputs. |
+| `JEV_MCP_IMAGE_ROOTS` | unset | Compatible transport only: `;`-separated directory allowlist for `path` image inputs. Unset allows any readable path; the PNG/JPEG/WebP magic-byte check always applies. |
 
 ### Transport resilience
 
@@ -809,9 +822,32 @@ export JEV_API_KEY=your-compatible-provider-key
 export JEV_MCP_MODEL=openjev
 ```
 
-The server sends `POST` requests with `{ model, state, questions }` and requires the standard response shape: an `answers` object plus a `usage` object reporting `input_tokens` and `output_tokens`, with an optional `model` string echoing the model that answered. Envelope problems (a non-object body or `answers`, malformed `usage` counts, a non-string `model`) are rejected at the transport boundary. Individual answers are not judged here: each tool validates them under its own `invalid_response` contract, so a missing or malformed answer fails closed in the tool instead of aborting the call. `JEV_API_BASE_URL` must be the full endpoint URL including the `/v1/systemone` path; it is used verbatim, with no trailing-slash or path normalization. The endpoint and credentials are kept in the local process environment. This adapter is provider-neutral; OpenJEV is one example, not a hard-coded dependency.
+The server sends `POST` requests with `{ model, state, questions }` — plus the optional `image` / `images` / `assets` fields described below — and requires the standard response shape: an `answers` object plus a `usage` object reporting `input_tokens`. `output_tokens` is preferred and, when absent, derived from `total_tokens` if present or counted as zero (Bailian omits it). An optional `model` string echoes the model that answered, and a shape-checked `request_id` is passed through when the endpoint reports one. Envelope problems (a non-object body or `answers`, malformed `usage` counts, a non-string `model`) are rejected at the transport boundary. Individual answers are not judged here: each tool validates them under its own `invalid_response` contract, so a missing or malformed answer fails closed in the tool instead of aborting the call. `JEV_API_BASE_URL` must be the full endpoint URL including the `/v1/systemone` path; it is used verbatim, with no trailing-slash or path normalization. The endpoint and credentials are kept in the local process environment. This adapter is provider-neutral; OpenJEV is one example, not a hard-coded dependency.
 
 One compatibility note: the default model is `jev-latest`, and not every endpoint implements that alias. If calls fail against your endpoint with a client-error status, set `JEV_MCP_MODEL` to the model id your endpoint supports (bare, without a provider prefix like `opencode/`).
+
+### Alibaba Cloud Bailian decision-model (images, 16-question batches)
+
+Bailian's `decision-model` implements the same System One contract, including image inputs, through the compatible transport — either directly or relayed by a local gateway such as [magpie](https://github.com/yetone/magpie), whose `/v1/systemone` forwards the request body unchanged apart from `model`:
+
+```bash
+export JEV_PROVIDER=compatible
+export JEV_API_BASE_URL=http://127.0.0.1:3425/v1/systemone   # magpie relay; or the Token Plan endpoint:
+# export JEV_API_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone
+export JEV_API_KEY=magpie                                    # or your sk-sp-... Token Plan key
+export JEV_MCP_MODEL=bailian-token-plan/decision-model      # or decision-model when calling Bailian directly
+export JEV_MCP_MAX_QUESTIONS_PER_REQUEST=16
+```
+
+What this fork adds for Bailian, inside the compatible transport only:
+
+- **16 questions per request.** Questions beyond `JEV_MCP_MAX_QUESTIONS_PER_REQUEST` are split into consecutive batches; answers are merged, `usage` is summed, and results report `chunks` (requests made) plus the last `request_id`. Each batch re-sends `state` and shared images, so token usage grows with the batch count.
+- **No `usage.output_tokens`.** Usage is accepted with `input_tokens` alone; `total_tokens`, when present, yields the output count.
+- **Images** are accepted by `jev_ask` in three mutually exclusive forms: `image` (one shared image), `images` (up to 4 shared images), and `assets` (id → image, up to 16; an asset is bound to a question by an exact full-string match of its id in `state` for every question, or in that question's `instructions` / `criteria` for that question alone). Every asset must be referenced, and when questions are chunked each batch carries only the assets its questions or the state reference. `jev_noul` accepts `images` (max 4, shared by every proposition). Limits: at most 4 images visible to any one question; PNG, JPEG, and WebP only.
+- **Image sources.** `url` (public HTTP(S) URL or `data:` URL) passes through. `path` reads a local PNG/JPEG/WebP file after a magic-byte and size check (`JEV_MCP_MAX_IMAGE_BYTES`, optional `JEV_MCP_IMAGE_ROOTS` allowlist) and sends it as a `data:` URL; `data_base64` is accepted and sent the same way, because Bailian's Token Plan endpoint rejects the raw `data_base64` field with `IMAGE_BASE64_INVALID`. Prefer `path` or `url` over inline base64 — a screenshot in base64 would flood the agent's context.
+- **Error detail.** Non-2xx bodies from Bailian are reduced to a shape-checked code (`error_code` or nested `error.code`, e.g. `invalid_parameter_error`) and a `request_id` in the error text; the upstream `message` is never surfaced, and the key is redacted.
+
+A note on the Alibaba Token Plan terms: the plan allows interactive use inside coding and agent tools only — not application backends, batch scripts, or other non-interactive automation. Quota exhaustion returns 429 and does not fall back to pay-as-you-go.
 
 ## Also in the family
 

@@ -8,6 +8,15 @@ export const MAX_CANDIDATES = 250;
 /** Default per-candidate text cap (characters) to keep request size bounded. */
 export const MAX_CANDIDATE_CHARS = 2000;
 
+/** Images a single question may see (Bailian decision-model cap; state refs count for every question). */
+export const MAX_IMAGES_PER_QUESTION = 4;
+
+/** Image assets one request may carry (Bailian decision-model cap). */
+export const MAX_ASSETS_PER_REQUEST = 16;
+
+/** Typed questions jev_ask accepts in one call before the caller must split. */
+export const MAX_ASK_QUESTIONS = 64;
+
 // Float-safe tolerance for probability-sum checks: a mathematically exact
 // 0.01 delta (e.g. a 0.99 sum) can compare greater than 0.01 in IEEE-754.
 export const PROBABILITY_SUM_TOLERANCE = 0.01 + 1e-12;
