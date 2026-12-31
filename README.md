@@ -3,6 +3,8 @@
 [![CI](https://github.com/jkudish/jev-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/jkudish/jev-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+> **Private fork** `@linduxiang/jev-mcp` (branch `feat/bailian-images`, upstream [jkudish/jev-mcp](https://github.com/jkudish/jev-mcp)): Alibaba Cloud Bailian `decision-model` support — usage without `output_tokens`, 16-question batching, image inputs (`image` / `images` / `assets`, local `path`), and the extra `jev_ask` tool. Published to a private Gitea npm registry; see [Alibaba Cloud Bailian decision-model](#alibaba-cloud-bailian-decision-model-images-16-question-batches).
+
 <p align="center">
   <img src=".github/jev-mcp-og.png" alt="jev-mcp — Fast, cheap, typed judgments from TypeSafe's Jev model, as MCP tools." />
 </p>
@@ -829,6 +831,17 @@ One compatibility note: the default model is `jev-latest`, and not every endpoin
 ### Alibaba Cloud Bailian decision-model (images, 16-question batches)
 
 Bailian's `decision-model` implements the same System One contract, including image inputs, through the compatible transport — either directly or relayed by a local gateway such as [magpie](https://github.com/yetone/magpie), whose `/v1/systemone` forwards the request body unchanged apart from `model`:
+
+Install this fork from the private Gitea npm registry:
+
+```bash
+npm config set @linduxiang:registry http://172.168.11.209:3000/api/packages/fengyege/npm/
+npm config set //172.168.11.209:3000/api/packages/fengyege/npm/:_authToken <Gitea token with read:package>
+npx -y @linduxiang/jev-mcp
+# off the 172.168.11.0/24 LAN, use the Tailscale host 100.113.49.31:3000 instead and set replace-registry-host=always
+```
+
+Run it against Bailian with:
 
 ```bash
 export JEV_PROVIDER=compatible

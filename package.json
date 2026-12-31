@@ -1,13 +1,13 @@
 {
-  "name": "@jkudish/jev-mcp",
-  "version": "0.15.0",
+  "name": "@linduxiang/jev-mcp",
+  "version": "0.15.1",
   "description": "MCP server exposing TypeSafe Jev as purpose-built judgment tools: verify claims, screen for injection, find, rerank, classify, decide, compare passages, extract fields, review patches, and gate completion claims, each with typed probabilities.",
   "type": "module",
   "license": "MIT",
   "author": "Joey Kudish",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jkudish/jev-mcp.git"
+    "url": "git+https://github.com/theLastWinner/jev-mcp.git"
   },
   "bin": {
     "jev-mcp": "dist/index.js"
@@ -58,6 +58,6 @@
     "typescript": "^7.0.2"
   },
   "publishConfig": {
-    "access": "public"
+    "registry": "http://172.168.11.209:3000/api/packages/fengyege/npm/"
   }
 }

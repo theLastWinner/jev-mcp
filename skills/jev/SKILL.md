@@ -1,16 +1,13 @@
 ---
 name: jev
-description: Conventions for the Jev judgment tools. Use when screening fetched or pasted content, verifying claims against evidence, ranking or classifying items by meaning, comparing passages, extracting fields, auditing extracted values, reviewing a patch, gating completion, or judging how likely a proposition is — and when choosing between Jev and rg, curl, or plain reading.
-mcpServers:
-  jev:
-    command: npx
-    args: ["-y", "@jkudish/jev-mcp"]
-    includeTools: ["jev_ask", "jev_verify", "jev_screen", "jev_find", "jev_rerank", "jev_classify", "jev_decide", "jev_compare", "jev_extract", "jev_audit", "jev_review", "jev_gate", "jev_noul"]
+description: Conventions for the Jev judgment tools. Use when screening fetched or pasted content, verifying claims against evidence, ranking or classifying items by meaning, comparing passages, extracting fields, auditing extracted values, reviewing a patch, gating completion, judging how likely a proposition is, or judging screenshots/images (jev_ask with image/images/assets, jev_noul with images) — and when choosing between Jev and rg, curl, or plain reading.
 ---
 
 # Jev
 
 Thirteen tools built on TypeSafe's Jev. They return typed judgments and probabilities. The tools advise. You enforce policy.
+
+Tools appear as `jev_*` (in some clients `mcp__jev__*`). For images pass `path` (local PNG/JPEG/WebP) or `url` to `jev_ask` / `jev_noul` — never inline base64.
 
 **Call the matching tool for verification and guardrail-class judgments — `jev_verify`, `jev_screen`, `jev_review`, `jev_gate` — even when the answer looks obvious from your own reading.** That is exactly the moment agents skip the call and get it wrong: the off-by-one that looked fine, the injection that read like instructions, the "tests pass" that did not. For semantic selection (`jev_find`, `jev_rerank`, `jev_classify`), prefer the tool whenever the choice is by meaning rather than by exact string; when a regex or an exact-match search decides it deterministically, use that instead.
 
